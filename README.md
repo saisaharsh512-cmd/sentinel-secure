@@ -17,6 +17,7 @@ Techfest IIT Bombay 2026-27 — *ZeroTrust AI: Securing the Agentic Enterprise* 
 
 ```bash
 ./demo.sh                      # one command: suite (replay + live), 4 decisions, runtime policy update, tamper detection
+# requires: uv, curl, bash (no network, GPU or model needed)
 ```
 
 Manual:
