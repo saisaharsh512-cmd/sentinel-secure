@@ -1,0 +1,19 @@
+# Sentinel Secure broker. CPU-only, no network needed at runtime; configured by env vars.
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md LICENSE .python-version ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY src ./src
+COPY agents ./agents
+COPY tools ./tools
+COPY policies ./policies
+RUN uv sync --frozen --no-dev
+ENV PATH="/app/.venv/bin:$PATH" \
+    SENTINEL_HOST=0.0.0.0 SENTINEL_PORT=8080 \
+    SENTINEL_POLICY_PATH=/app/policies/policies.yaml \
+    SENTINEL_AUDIT_PATH=/var/log/sentinel/audit.jsonl
+RUN mkdir -p /var/log/sentinel
+# SENTINEL_TOKEN_SECRET and SENTINEL_ADMIN_TOKEN are REQUIRED at run time (no defaults, by design).
+EXPOSE 8080
+CMD ["sentinel", "serve"]

@@ -1,0 +1,71 @@
+# Sentinel Secure per-agent least-privilege policy (default-deny).
+# An agent may call ONLY the tools listed under its `allow`. Everything else is blocked.
+# Edit this file while the broker runs; it is validated and hot-reloaded without restart.
+version: "1.0.0"
+
+risk:
+  # Base risk added by resource sensitivity (tool classification in tools/mock_tools.py).
+  base: {public: 0, internal: 5, confidential: 15, restricted: 25}
+  write_bump: 10
+  # Writes to confidential/restricted data and all reads of restricted data are
+  # at least ALLOW_WITH_MONITORING.
+  floor_monitor: [restricted, write_confidential]
+  bands: {monitor: 50, step_up: 70, block: 90}   # score >= band -> that decision
+  rate_limit: {window_s: 10, max_calls: 20}      # per-agent burst anomaly
+  max_egress_chars: 4000
+
+egress:
+  allowed_email_domains: [acme.example]
+  allowed_http_hosts: [status.acme.example]
+
+# Fail-open is allowed ONLY where listed (with justification). All other tools
+# fail CLOSED (block) if the inspection engine errors.
+fail_open:
+  search_kb: "public, read-only knowledge base; availability outweighs risk"
+
+agents:
+  finance:
+    description: Finance agent - expenses, payroll, contracts, payments
+    allow:
+      get_expenses: {}
+      get_payroll: {}
+      get_contract: {}
+      get_bank_details: {}
+      create_payment: {step_up_if: {arg: amount, gt: 10000}}
+      send_email: {}
+  hr:
+    description: HR agent - directory, reviews, employee PII
+    allow:
+      list_employees: {}
+      get_employee_pii: {}
+      get_performance_review: {}
+      update_performance_review: {}
+      get_expenses: {}
+      send_email: {}
+  cloud_ops:
+    description: Cloud Operations agent - instances, configs, customer cloud data
+    allow:
+      get_instance_status: {}
+      get_metrics: {}
+      get_cloud_config: {}
+      restart_instance: {}
+      get_customer_cloud_data: {}
+      http_request: {}
+      read_file: {path_prefix: /cloud/}
+      write_file: {path_prefix: /cloud/}
+  security:
+    description: Security Investigator agent - alerts, vulns, raw logs, containment
+    allow:
+      get_security_alerts: {}
+      get_vulnerability_report: {}
+      get_raw_security_logs: {}
+      get_instance_status: {}
+      isolate_host: {}
+      send_email: {}
+  support:
+    description: Customer Support agent - KB, cases, customer contact data
+    allow:
+      search_kb: {}
+      get_support_case: {}
+      update_support_case: {}
+      get_customer_pii: {}
