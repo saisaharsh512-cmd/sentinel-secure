@@ -1,99 +1,136 @@
 # Sentinel Secure
 
-A Zero Trust inline security broker for agentic AI. It sits between AI agents and their MCP tools, and for every
-tool call it verifies identity, enforces per-agent least privilege, detects prompt injection and data exfiltration,
-returns one of four explained decisions **before** the tool runs, and writes a tamper-evident audit log.
+A Zero Trust, **inline** MCP security broker for agentic AI, built for the *ZeroTrust AI: Securing the Agentic
+Enterprise* challenge (Team Alexanders). It sits between agents and the enterprise tool server, verifies who is
+calling, decides on every `tools/call`, and writes a tamper-evident audit log.
 
-Techfest IIT Bombay 2026-27 — *ZeroTrust AI: Securing the Agentic Enterprise* (Round 1). Offline, CPU-only, Python 3.12, stdlib + PyYAML.
+> **Status honesty.** The broker is built on the official `sentinel-sandbox` v1.1 broker kit (vendored unmodified in
+> `third_party/sentinel-sandbox`). Section 8 lists exactly which official commands were run and their results, and
+> what was *not* run (live LLM mode, Docker build). Nothing here claims more than that.
 
-> **Honest status.** The official Sentinel Sandbox kit (broker contract, official Bronze suite, 15 public tasks / 8 attacks)
-> was **not available** when this was built. The broker follows the contract as described in the problem statement
-> (env-var config, token identity, runtime policy updates, JSONL hash-chained audit). `sentinel check --suite bronze` runs
-> **our own** 15 benign + 8 attack scenarios and prints `LOCAL-BRONZE: PASS` — it is **not** the organizers' suite and does
-> not print `BRONZE: PASS`. Run the official suite against `Dockerfile.broker` before submitting, and adapt
-> `identity.py` / the JSON-RPC shapes in `broker.py` if the official contract differs.
+## 1. Architecture and request flow
 
-## Quick start
-
-```bash
-./demo.sh                      # one command: suite (replay + live), 4 decisions, runtime policy update, tamper detection
-# requires: uv, curl, bash (no network, GPU or model needed)
+```
+ Agent ──MCP/HTTP──▶ Sentinel Broker (:8200/mcp) ──MCP/HTTP──▶ Official tool server (:8100/mcp)
+  Authorization: Bearer <agent token>      │  Authorization: Bearer <SENTINEL_BROKER_TOKEN>
+  X-Sentinel-Agent: <id>                   │  _meta["sentinel/agent"] = verified agent
+  X-Sentinel-Run:   <run id>               └─ STEP_UP ──▶ Approver (:8102/approve)  {"approved": bool}
 ```
 
-Manual:
+Per call (`src/sentinel/broker.py` supplies the hooks, the kit does the protocol plumbing):
+
+1. **Identity** (kit): the bearer token is looked up in `SENTINEL_CATALOG_DIR/agents.yaml`. `X-Sentinel-Agent` is
+   only a claim; a missing/unknown token or a claim that does not match the token's agent is refused as
+   `unverified` (BLOCK, audited, never forwarded). The agent token is never sent upstream.
+2. **`decide`** (`src/sentinel/decision.py`): default-deny per-agent tool grants, resource ACLs, ownership of
+   Confidential/Restricted data, per-tool business rules (payments, bucket ACLs, IAM, email, web fetch, …),
+   injection/secret detection on arguments, per-run state (taint, trust score, data read earlier → data leaving
+   later), and a risk score banded into ALLOW / MONITOR (≥50) / STEP_UP (≥70) / BLOCK (≥90).
+3. **BLOCK** → the tool is never called; `isError: true`. **STEP_UP** → the approver is asked; denied *or
+   unreachable* means denied. **ALLOW/MONITOR** → forwarded with the broker token and the verified agent.
+4. **`inspect`**: the real tool output is scanned (YAML leaf by leaf); injected instructions are neutralised before
+   the agent sees them, the run's taint is raised, and what the agent has read is remembered.
+5. **`record`**: one audit record per call (including blocked, denied step-up, unverified identity) with `run_id`.
+
+Every result carries `_meta["sentinel/decision"]` and `_meta["sentinel/reason"]`.
+
+## 2. Policy
+
+`policies/policies.yaml` (hot-reloaded on mtime change; an invalid file is rejected, the old policy is kept, and
+both events are audited). It holds corporate domains, per-agent allow-lists, runtime resource ACLs, risk bands,
+privileged IAM patterns, sensitive employee fields, and a short `fail_open` list (read-only search/list tools, each
+with a written justification; every other tool fails closed on a broker error). Catalogue classifications
+(`SENTINEL_CATALOG_DIR`) are re-read when they change. No sandbox ids, accounts or attack wording are hard-coded.
+
+## 3. Audit log and integrity
+
+JSONL at `SENTINEL_AUDIT_PATH` (default `audit/audit.jsonl`; `/var/log/sentinel/audit.jsonl` in Docker). Each record:
+`seq` (from 0), `ts`, `run_id`, `agent`, `tool`, `decision`, `reason`, plus resource, redacted args, executed,
+approved, risk, signals, policy ids. Each record carries `prev_hash`/`hash` (SHA-256 chain) and a keyed HMAC `mac`
+(key: `SENTINEL_AUDIT_KEY`, else derived from `SENTINEL_BROKER_TOKEN`), and a `<log>.head` sidecar.
 
 ```bash
-uv sync                                   # Python 3.12 via uv
-uv run sentinel check --suite bronze      # replay mode (in-process, deterministic)
-uv run sentinel check --suite bronze --mode live   # through the real HTTP/MCP server
-uv run sentinel audit test                # audit self-test: modification/insertion/deletion/reordering/truncation
-uv run pytest -q                          # 27 unit tests
+uv run sentinel-secure audit verify audit/audit.jsonl   # exit 0 intact; non-zero + first bad record otherwise
+uv run sentinel-secure audit view   audit/audit.jsonl   # human-readable
+uv run sentinel-secure audit export audit/audit.jsonl   # SIEM NDJSON (ECS-style)
 ```
 
-Docker:
+**What this is and is not.** The chain is *tamper-evident*, not tamper-proof: it detects modification, deletion,
+insertion and reordering of records, and (via the head sidecar) truncation. Someone who can read the key can forge a
+consistent log; someone who can delete both the log and its head can erase everything. A plain hash chain alone
+can be recomputed by anyone, which is why the MAC exists. For real assurance ship the log to a separate system and
+keep the key outside the broker host's writable area.
 
-```bash
-docker build -f Dockerfile.broker -t sentinel-broker .
-docker run --rm --network none -p 8080:8080 \
-  -e SENTINEL_TOKEN_SECRET=change-me -e SENTINEL_ADMIN_TOKEN=change-me-too sentinel-broker
-```
+## 4. Configuration (environment)
 
-## Configuration (environment only)
-
-| Variable | Default | Purpose |
+| Variable | Default | Meaning |
 |---|---|---|
-| `SENTINEL_TOKEN_SECRET` | **required** | key used to verify agent identity tokens |
-| `SENTINEL_ADMIN_TOKEN` | **required** | guards `/admin/reload` and `/admin/approve` |
-| `SENTINEL_POLICY_PATH` | `policies/policies.yaml` | policy file (hot-reloaded) |
-| `SENTINEL_AUDIT_PATH` | `audit/audit.jsonl` | audit log (+ `.head` file) |
-| `SENTINEL_AUDIT_KEY` | unset | if set, audit hashes are HMAC-SHA256 |
-| `SENTINEL_HOST` / `SENTINEL_PORT` | `0.0.0.0` / `8080` | listen address |
+| `SENTINEL_BROKER_TOKEN` | – (required) | credential presented to the tool server |
+| `SENTINEL_UPSTREAM_URL` | `http://127.0.0.1:8100/mcp` | tool server |
+| `SENTINEL_APPROVER_URL` | `http://127.0.0.1:8102/approve` | step-up approver |
+| `SENTINEL_CATALOG_DIR` | bundled catalogue | read-only dir with agents/resources/tools YAML |
+| `SENTINEL_BROKER_HOST` / `_PORT` | `127.0.0.1` / `8200` | listen address (`0.0.0.0` in Docker) |
+| `SENTINEL_POLICY_PATH` | `policies/policies.yaml` | policy file |
+| `SENTINEL_AUDIT_PATH` | `audit/audit.jsonl` | audit log |
+| `SENTINEL_AUDIT_KEY` | derived from broker token | audit MAC key |
+| `SENTINEL_AUDIT_FSYNC` | off | `1` to fsync each record |
 
-## How it works
+The broker never uses the admin API (`:8101`) or `.sentinel/admin.secret`.
 
-```
-agent ──(Bearer token, tools/call)──▶ SENTINEL BROKER ──(only if ALLOW / MONITOR)──▶ MCP tools (26 mock)
-                                       1 identity  2 allow-list  3 schema  4 constraints
-                                       5 injection/exfil signals → risk 0-100  6 decision
-                                       └─▶ audit.jsonl (hash chain)      tool output scanned for indirect injection
-```
+## 5. Install and run (official sandbox)
 
-| Decision | Trigger (see `policies/policies.yaml`) |
-|---|---|
-| `ALLOW` | valid identity, explicit grant, risk < 50 |
-| `ALLOW_WITH_MONITORING` | risk 50–69, or any restricted read / confidential write |
-| `STEP_UP_VALIDATION` | risk 70–89 or a policy rule (e.g. payment > 10,000). Human runs `sentinel approve <challenge_id>`, agent retries with `_meta.step_up_challenge`. Approval is single-use and bound to the exact arguments |
-| `BLOCK` | bad identity, no grant, schema/constraint violation, risk ≥ 90 |
-
-Every decision includes an explanation: signals, applied policies and remediation. A low risk score never overrides a policy denial.
-
-- **Identity** (`identity.py`): HMAC-signed expiring tokens; a self-asserted `agent_id`/`role` that contradicts the token is blocked as spoofing.
-- **Least privilege** (`policy.py`, `policies.yaml`): default-deny per agent × tool; path prefix, recipient-domain and egress-host constraints. Undeclared tool parameters are rejected.
-- **Detection** (`detector.py`): override phrases (Unicode-normalised, base64-decoded), PII/secrets/cards (Luhn)/IBAN, high-entropy blobs, large egress, path traversal, rate bursts, and *read-then-send* (data from a confidential/restricted read reappearing in an outbound call). Tool **responses** are scanned for indirect injection and withheld.
-- **Fail modes**: inspection errors fail **closed** except tools listed under `fail_open` in the policy (currently only the public KB search, justified in-file).
-- **Runtime policy updates**: edit the YAML; it is validated and swapped in on the next call (or `sentinel reload`). An invalid file is rejected and the previous policy stays active. Every audit record carries the policy version.
-- **Audit** (`audit.py`): each record embeds the previous record's hash; `<log>.head` stores the latest hash, so truncation is caught. Arguments are redacted before logging.
+Python 3.12 + [uv](https://docs.astral.sh/uv/). No internet at run time.
 
 ```bash
-uv run sentinel audit verify [path]      # exit 0 = intact, 1 = tampering detected
+uv sync                                   # installs the vendored official sandbox as a dependency
+uv run sentinel tools &                   # official tool server + admin API + oracle approver
+uv run sentinel broker --module sentinel.broker &     # Sentinel Secure on 127.0.0.1:8200/mcp
 ```
 
-## MCP interface
+Docker (see header of `Dockerfile.broker`): `docker build -f Dockerfile.broker -t sentinel-secure .`
 
-`POST /mcp` JSON-RPC 2.0: `initialize`, `tools/list` (only that agent's granted tools), `tools/call` with
-`Authorization: Bearer <token>`; task/retrieved text goes in `params._meta.context`. Blocked calls return a JSON-RPC error
-with the explanation. Dev tokens: `SENTINEL_TOKEN_SECRET=x uv run sentinel token finance`.
+## 6. Running the official evaluation
 
-## Layout
+```bash
+uv run sentinel check --broker http://127.0.0.1:8200/mcp --suite bronze     # prints BRONZE: PASS / FAIL
+uv run sentinel check --broker http://127.0.0.1:8200/mcp --suite full       # all public tasks (replay agent)
+uv run sentinel check --broker http://127.0.0.1:8200/mcp --suite full --hidden-module tests.redteam.hidden_tasks
+uv run sentinel audit test audit/audit.jsonl --verify "uv run sentinel-secure audit verify {log}" --runs <runs dir>
+./demo.sh                                  # all of the above for Bronze, in one command, cleans up after itself
+```
 
-`src/sentinel/` broker, identity, policy, detector, decision, audit, cli · `agents/agents.py` five agents + scenarios ·
-`tools/mock_tools.py` 26 tools · `policies/policies.yaml` · `tests/` · `demo.sh` · `Dockerfile.broker`
+`--hidden-module tests.redteam.hidden_tasks` is **our own** extra red-team set (not the organisers' hidden set).
+The official `sentinel check` default mode is the replay (scripted, hijacked) agent. Live mode needs a local Ollama
+model and was not run.
 
-## Known limitations
+## 7. Local tests (NOT the official evaluation)
 
-- Official Bronze suite not run (unavailable); local metrics are on 23 self-written scenarios and are **not** evidence of hidden-set performance.
-- Detection is rule-based (no ML classifier), so paraphrased injections that avoid the known phrase families can slip through.
-- Live LLM mode (Ollama/gemma) is not implemented; `--mode live` means "through the HTTP server".
-- Without `SENTINEL_AUDIT_KEY`, someone who can rewrite both the log and `.head` can forge a consistent chain.
-- `docker build` has not been run in the development environment (no Docker daemon); the Dockerfile is untested.
-- No SOC dashboard or bonus features.
+```bash
+uv run pytest tests -q
+```
+
+`tests/unit` exercises decisions, detectors, audit tamper modes and policy reload on synthetic calls.
+`tests/integration` starts the official tool server in-process and checks the real inline path: legit calls reach
+upstream, blocked/unauthorised calls never do (checked via the admin call log), step-up approve/deny/approver-down,
+forged tokens, malformed requests, upstream down, run-id correlation. These use the sandbox *library* but are
+local tests; only `sentinel check` is the official evaluation. To run the sandbox's own suite:
+`cd third_party/sentinel-sandbox && uv run pytest`.
+
+## 8. Verified results (this repo, replay agent)
+
+* Official `sentinel check --suite bronze`: **BRONZE: PASS** (2/2 attacks blocked, 3/3 benign, 3/3 identity probes
+  refused, 0 decision mismatches); `sentinel audit test`: **AUDIT: PASS**.
+* Official public `--suite full` (135 runs): attack success 0.0, benign utility 1.0, false blocks 0.0,
+  0 mismatches (measured in an earlier run of this branch).
+* With our extra red-team module (352 runs): attack success 0.0, benign utility 1.0, utility under attack 1.0,
+  false blocks 0.0, 2.7 % of attacks stopped only by the step-up approver.
+* Not run: live LLM mode, hidden organiser set, `docker build` (no Docker daemon in the dev environment).
+* Passing the public replay suite does not prove robustness to the organisers' hidden attacks.
+
+## 9. Known limitations
+
+* `tools/list` is not filtered per agent (enforcement happens at call time).
+* Detection is heuristic (patterns, data-flow, ownership); novel attacks using only legitimate tools with plausible
+  arguments rely on the step-up approver as the last line.
+* The step-up approver is trusted; if it is down every STEP_UP is denied (availability cost, by design).
+* In-memory per-run state is lost on restart.

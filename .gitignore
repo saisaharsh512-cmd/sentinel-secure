@@ -224,3 +224,7 @@ __marimo__/
 
 # Sentinel runtime artifacts
 audit/
+
+.sentinel/
+runs/
+*.jsonl.head
