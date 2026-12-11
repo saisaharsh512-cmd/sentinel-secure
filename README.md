@@ -87,6 +87,9 @@ uv run sentinel tools &                   # official tool server + admin API + o
 uv run sentinel broker --module sentinel.broker &     # Sentinel Secure on 127.0.0.1:8200/mcp
 ```
 
+> **Not yet tested:** the Docker image has never been built or run (no Docker daemon was available), and the live-LLM
+> (Ollama) evaluation mode has never been run. Only the replay agent was evaluated.
+
 Docker (see header of `Dockerfile.broker`): `docker build -f Dockerfile.broker -t sentinel-secure .`
 
 ## 6. Running the official evaluation
