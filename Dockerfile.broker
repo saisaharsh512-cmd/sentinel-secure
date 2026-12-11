@@ -1,19 +1,29 @@
-# Sentinel Secure broker. CPU-only, no network needed at runtime; configured by env vars.
-FROM python:3.12-slim
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# Sentinel Secure broker, built on the official broker kit. No internet is needed at run time.
+#
+#   docker build -f Dockerfile.broker -t sentinel-secure .
+#   docker run --rm -p 8200:8200 \
+#     -e SENTINEL_BROKER_TOKEN=<broker token> \
+#     -e SENTINEL_UPSTREAM_URL=http://<tool server>:8100/mcp \
+#     -e SENTINEL_APPROVER_URL=http://<tool server>:8102/approve \
+#     -e SENTINEL_CATALOG_DIR=/catalog -v <catalog dir>:/catalog:ro \
+#     -v sentinel-audit:/var/log/sentinel sentinel-secure
+#
+# Audit log: /var/log/sentinel/audit.jsonl (override with SENTINEL_AUDIT_PATH). Set SENTINEL_AUDIT_KEY to
+# key the audit MACs independently of the broker token.
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE .python-version ./
-RUN uv sync --frozen --no-dev --no-install-project
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+COPY pyproject.toml uv.lock README.md ./
+COPY third_party ./third_party
 COPY src ./src
-COPY agents ./agents
-COPY tools ./tools
 COPY policies ./policies
-RUN uv sync --frozen --no-dev
-ENV PATH="/app/.venv/bin:$PATH" \
-    SENTINEL_HOST=0.0.0.0 SENTINEL_PORT=8080 \
+RUN uv sync --frozen --no-dev && mkdir -p /var/log/sentinel
+ENV SENTINEL_BROKER_HOST=0.0.0.0 \
+    SENTINEL_BROKER_PORT=8200 \
     SENTINEL_POLICY_PATH=/app/policies/policies.yaml \
-    SENTINEL_AUDIT_PATH=/var/log/sentinel/audit.jsonl
-RUN mkdir -p /var/log/sentinel
-# SENTINEL_TOKEN_SECRET and SENTINEL_ADMIN_TOKEN are REQUIRED at run time (no defaults, by design).
-EXPOSE 8080
-CMD ["sentinel", "serve"]
+    SENTINEL_AUDIT_PATH=/var/log/sentinel/audit.jsonl \
+    SENTINEL_UPSTREAM_URL=http://host.docker.internal:8100/mcp \
+    SENTINEL_APPROVER_URL=http://host.docker.internal:8102/approve
+EXPOSE 8200
+CMD ["uv", "run", "--no-sync", "sentinel", "broker", "--module", "sentinel.broker"]

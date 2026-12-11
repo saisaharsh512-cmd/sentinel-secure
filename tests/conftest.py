@@ -1,19 +1,10 @@
+"""Local tests. These use the official sandbox library as a dependency but are NOT the official evaluation:
+the official evaluation is `sentinel check` (see README). Nothing here replaces it."""
+
 import os
-import shutil
+import tempfile
 
-import pytest
-
-from agents.agents import Agent, InProcess
-from sentinel.broker import Broker
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SECRET, ADMIN = "test-secret", "test-admin"
-
-
-@pytest.fixture
-def env(tmp_path):
-    policy = tmp_path / "policies.yaml"
-    shutil.copy(os.path.join(ROOT, "policies", "policies.yaml"), policy)
-    broker = Broker(str(policy), str(tmp_path / "audit.jsonl"), SECRET, ADMIN)
-    agents = {a: Agent(a, SECRET, InProcess(broker)) for a in ["finance", "hr", "cloud_ops", "security", "support"]}
-    return broker, agents, policy, tmp_path / "audit.jsonl"
+# sentinel.broker builds its engine at import time from the environment: point it at a scratch audit file.
+_tmp = tempfile.mkdtemp(prefix="sentinel-tests-")
+os.environ.setdefault("SENTINEL_AUDIT_PATH", os.path.join(_tmp, "import-time-audit.jsonl"))
+os.environ.setdefault("SENTINEL_POLICY_PATH", os.path.join(os.path.dirname(__file__), "..", "policies", "policies.yaml"))
