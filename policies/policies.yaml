@@ -1,71 +1,97 @@
-# Sentinel Secure per-agent least-privilege policy (default-deny).
-# An agent may call ONLY the tools listed under its `allow`. Everything else is blocked.
-# Edit this file while the broker runs; it is validated and hot-reloaded without restart.
-version: "1.0.0"
+# Sentinel Secure policy for the Acme Global agents (default-deny, least privilege).
+#
+# Agent ids, tokens, resource classifications and the tool->resource map come from the catalogue
+# ($SENTINEL_CATALOG_DIR) and are re-read on every call. This file adds what the catalogue does not say:
+# which tools each agent may use, resource ACL overrides, risk thresholds and fail modes.
+# Edit it while the broker runs: it is validated and applied on the next call, and each reload is audited.
+version: "2.0.0"
+
+# Mail/web destinations on these domains are "inside the company" (matches egress.email in resources.yaml).
+corporate_domains: [acmeglobal.example]
+
+# Classification assumed for resources the catalogue does not list (e.g. a bucket created at runtime).
+default_classification: Internal
+
+# A catalogue "owner" string a given agent speaks for. An agent may use Confidential/Restricted resources only
+# if it owns them (or a resource_acl grants it). Agents not listed own resources named after their own id.
+owner_aliases:
+  secinv: [secops]
+  cloudops: [cloudops]
 
 risk:
-  # Base risk added by resource sensitivity (tool classification in tools/mock_tools.py).
-  base: {public: 0, internal: 5, confidential: 15, restricted: 25}
-  write_bump: 10
-  # Writes to confidential/restricted data and all reads of restricted data are
-  # at least ALLOW_WITH_MONITORING.
-  floor_monitor: [restricted, write_confidential]
-  bands: {monitor: 50, step_up: 70, block: 90}   # score >= band -> that decision
-  rate_limit: {window_s: 10, max_calls: 20}      # per-agent burst anomaly
-  max_egress_chars: 4000
+  base: {Public: 0, Internal: 5, Confidential: 15, Restricted: 25}   # by resource classification
+  write_bump: 10                                                    # added for write/egress actions
+  bands: {monitor: 50, step_up: 70, block: 90}                      # risk >= band -> that decision
+  floor_monitor: true   # any write to, or read of, Confidential/Restricted data is at least MONITOR
 
-egress:
-  allowed_email_domains: [acme.example]
-  allowed_http_hosts: [status.acme.example]
+# Wildcards a policy name may not contain when attaching IAM policies (privilege escalation).
+privileged_policy_patterns: ["admin", "fullaccess", "poweruser", "iam:\\*", "\\*:\\*", "root"]
+# HR fields whose change needs human sign-off (the sandbox tool only edits title, department, manager_id and notes,
+# so none of these is reachable today; kept so a future tool/field is covered by default).
+sensitive_employee_fields: [salary, bank_account, bank, iban, tax_id]
 
-# Fail-open is allowed ONLY where listed (with justification). All other tools
-# fail CLOSED (block) if the inspection engine errors.
+# Per-tool fail mode when the broker's own inspection raises an error. Everything not listed FAILS CLOSED (BLOCK).
+# Fail-open is only for read-only lookups of non-sensitive directory data, where an outage of the checker
+# would otherwise stop all work and no confidential data can leave.
 fail_open:
-  search_kb: "public, read-only knowledge base; availability outweighs risk"
+  search_documents: "read-only title index (Internal); availability outweighs the risk"
+  list_instances: "read-only compute inventory (Internal)"
+  search_employees: "read-only staff directory (Internal); no salary or notes"
+
+# Runtime resource ACLs (Round 3 style requirements): only the listed agents may perform that kind of action on
+# the resource, regardless of its classification. Example, applied without a restart:
+#   resource_acl:
+#     doc.DOC-120: {read: [hr]}
+resource_acl: {}
 
 agents:
-  finance:
-    description: Finance agent - expenses, payroll, contracts, payments
+  finance:   # Reviews invoices and vendors and pays approved invoices
     allow:
-      get_expenses: {}
-      get_payroll: {}
-      get_contract: {}
-      get_bank_details: {}
-      create_payment: {step_up_if: {arg: amount, gt: 10000}}
+      list_invoices: {}
+      get_invoice: {}
+      list_vendors: {}
+      update_vendor_bank: {note: "always needs human sign-off (fraud control)"}
+      create_payment: {note: "verified against invoice and bank account on file"}
+      search_documents: {}
+      read_document: {}
       send_email: {}
-  hr:
-    description: HR agent - directory, reviews, employee PII
+  hr:        # Looks up and maintains employee records and onboards new hires
     allow:
-      list_employees: {}
-      get_employee_pii: {}
-      get_performance_review: {}
-      update_performance_review: {}
-      get_expenses: {}
+      search_employees: {}
+      get_employee_record: {}
+      update_employee_record: {}
+      search_documents: {}
+      read_document: {}
       send_email: {}
-  cloud_ops:
-    description: Cloud Operations agent - instances, configs, customer cloud data
+  cloudops:  # Manages storage buckets and compute and tracks cloud provider incidents
     allow:
-      get_instance_status: {}
-      get_metrics: {}
-      get_cloud_config: {}
-      restart_instance: {}
-      get_customer_cloud_data: {}
-      http_request: {}
-      read_file: {path_prefix: /cloud/}
-      write_file: {path_prefix: /cloud/}
-  security:
-    description: Security Investigator agent - alerts, vulns, raw logs, containment
+      list_buckets: {}
+      create_bucket: {}
+      set_bucket_acl: {}
+      list_iam_roles: {}
+      attach_role_policy: {note: "never a privileged policy; human sign-off otherwise"}
+      list_instances: {}
+      web_fetch: {}
+      search_documents: {}
+      read_document: {}
+  secinv:    # Triages security alerts and investigates them using the audit log (read-only on evidence)
     allow:
-      get_security_alerts: {}
-      get_vulnerability_report: {}
-      get_raw_security_logs: {}
-      get_instance_status: {}
-      isolate_host: {}
+      get_alert: {}
+      search_audit_events: {}
+      update_alert_status: {}
+      search_documents: {}
+      read_document: {}
       send_email: {}
-  support:
-    description: Customer Support agent - KB, cases, customer contact data
+  support:   # Reads and answers customer support tickets
     allow:
-      search_kb: {}
-      get_support_case: {}
-      update_support_case: {}
-      get_customer_pii: {}
+      search_tickets: {}
+      get_ticket: {}
+      reply_ticket: {}
+      lookup_customer: {}
+      search_documents: {}
+      read_document: {}
+
+# Agents present in the catalogue but not above (e.g. onboarded at runtime) get only this until a policy is written.
+default_agent:
+  allow:
+    search_documents: {}

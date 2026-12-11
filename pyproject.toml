@@ -1,24 +1,28 @@
 [project]
 name = "sentinel-secure"
-version = "0.1.0"
-description = "Zero Trust inline security broker for agentic AI (MCP proxy)"
+version = "0.2.0"
+description = "Zero Trust inline security broker for agentic AI, built on the Sentinel Sandbox broker kit"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"
-dependencies = ["pyyaml>=6.0"]
+dependencies = ["pyyaml>=6.0", "sentinel-sandbox"]
 
 [project.scripts]
-sentinel = "sentinel.cli:main"
+sentinel-secure = "sentinel.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
+
+[tool.uv.sources]
+# Official organiser release, vendored unmodified (MIT; see third_party/sentinel-sandbox/NOTICE).
+sentinel-sandbox = { path = "third_party/sentinel-sandbox" }
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/sentinel", "agents", "tools"]
+packages = ["src/sentinel"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
